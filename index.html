@@ -2225,11 +2225,86 @@ function exrev(id) {
 }
 function exjoin() { const c = normC($('#xcode').value), ids = MC().map(x => x.id), t = D.tasks.find(x => x.y == 'ex' && ids.includes(x.c) && xs(x).code && xs(x).code === c); if (!c || !t) return toast('ไม่พบข้อสอบที่ตรงกับรหัสนี้'); exs(t.id, true); }
 function exrows(t) { const c = D.classes.find(x => x.id == t.c), X = xs(t); return [['เลขที่', 'ชื่อ-นามสกุล', 'คะแนน', 'เต็ม', 'ร้อยละ', 'ผล'], ...ms(c).map(u => { const s = t.s[u]; return s && !s.run ? [rno(c, u), nm(u), s.g, t.max, (s.g / t.max * 100).toFixed(1), s.g / t.max * 100 >= X.pass ? 'ผ่าน' : 'ไม่ผ่าน'] : [rno(c, u), nm(u), '-', t.max, '-', s && s.run ? 'กำลังสอบ' : 'ยังไม่สอบ']; })]; }
+/* ---- การวิเคราะห์ข้อสอบรายข้อ (ตามตาราง Excel ค่าความยากและอำนาจจำแนก) ----
+   1) เรียงนักเรียนตามคะแนนรวม แบ่งกลุ่มสูง (ครึ่งบน) และกลุ่มต่ำ (ครึ่งล่าง) กลุ่มละ floor(N/2) คน
+   2) H = จำนวนคนในกลุ่มสูงที่ตอบข้อนั้นถูก, L = จำนวนคนในกลุ่มต่ำที่ตอบข้อนั้นถูก
+   3) R = H + L,  NG = จำนวนคนทั้งสองกลุ่มรวมกัน
+   4) ความยาก p = R / NG
+   5) อำนาจจำแนก r = (H - L) / NG
+   6) สรุปผล: ใช้ได้ เมื่อ 0.20 ≤ p ≤ 0.80 และ r ≥ 0.20 */
+const DIFF_BANDS = [   // [ค่าต่ำสุด, ระดับ, สีป้าย, ข้อเสนอแนะ]
+  [0.80, 'ง่ายมาก', 'ส', 'ควรปรับปรุงหรือตัดทิ้ง'],
+  [0.60, 'ค่อนข้างง่าย', 'ล', 'เก็บไว้ใช้ได้'],
+  [0.40, 'ปานกลาง', 'ม', 'เหมาะสมที่สุด เก็บไว้ใช้'],
+  [0.20, 'ค่อนข้างยาก', 'ล', 'เก็บไว้ใช้ได้'],
+  [-Infinity, 'ยากมาก', 'ข', 'ควรปรับปรุงหรือตัดทิ้ง']
+];
+const DISC_BANDS = [   // [ค่าต่ำสุด, ระดับ, สีป้าย]
+  [0.60, 'ดีมาก', 'ม'],
+  [0.40, 'ดี', 'ม'],
+  [0.20, 'พอใช้', 'ล'],
+  [0.10, 'ค่อนข้างต่ำ ควรปรับปรุง', 'ส'],
+  [-Infinity, 'ต่ำมาก ต้องปรับปรุง', 'ข']
+];
+const r6 = v => Math.round(v * 1e6) / 1e6;
+const diffOf = p => p == null ? null : DIFF_BANDS.find(b => p >= b[0]) || null;
+const discOf = r => r == null ? null : DISC_BANDS.find(b => r >= b[0]) || null;
+/* คำนวณ H, L, R, p, r และสรุปผลทุกข้อ รองรับทั้งข้อสอบออนไลน์ (s.a) และใบคำตอบ OMR (s.omr.a) */
+function itemStats(t) {
+  const online = !!t.q, key = t.omr ? (t.omr.k || []) : [];
+  const n = online ? t.q.length : (t.omr ? +t.omr.n || 0 : 0);
+  const S = Object.keys(t.s || {}).map(u => ({ u, s: t.s[u] })).filter(x => x.s && !x.s.run && (x.s.omr || x.s.a));
+  const N = S.length;
+  const sorted = S.sort((x, y) => (+y.s.g || 0) - (+x.s.g || 0) || String(x.u).localeCompare(String(y.u)));
+  const m = Math.floor(N / 2);
+  const hi = sorted.slice(0, m), lo = sorted.slice(N - m);
+  const ok = (x, i) => x.s.omr
+    ? okA(key[i] || '', (x.s.omr.a[i] == '-' ? '' : x.s.omr.a[i]) || '')
+    : !!x.s.a && x.s.a[i] === t.q[i].a;
+  const NG = hi.length + lo.length;
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    const hasKey = online || !!key[i];
+    const H = hi.filter(x => ok(x, i)).length, L = lo.filter(x => ok(x, i)).length, R = H + L;
+    const p = hasKey && NG ? r6(R / NG) : null;
+    const r = hasKey && NG ? r6((H - L) / NG) : null;
+    const use = p != null && p >= 0.2 && p <= 0.8 && r >= 0.2;
+    items.push({ i, H, L, R, p, r, b: diffOf(p), d: discOf(r), use, key: hasKey });
+  }
+  return { items, N, m, NG };
+}
+/* ตารางวิเคราะห์ข้อสอบ: คอลัมน์และสรุปผลเหมือนไฟล์ Excel ตัวอย่าง ใช้ได้ทั้งหน้าผลสอบและหน้าตรวจ OMR (om = true) */
+function diffTable(t, om) {
+  const { items, N, m, NG } = itemStats(t);
+  if (N < 2) return `<p class=mu style="margin-top:14px">ต้องมีนักเรียนที่ส่งข้อสอบอย่างน้อย 2 คน จึงแบ่งกลุ่มสูง-ต่ำและคำนวณได้</p>`;
+  const keyed = items.filter(x => x.key);
+  const ok = keyed.filter(x => x.use).length;
+  const note = `นักเรียน ${N} คน แบ่งเป็นกลุ่มสูง ${m} คน และกลุ่มต่ำ ${m} คน (เรียงตามคะแนนรวม) · NG = ${NG}`
+    + ` · p = R ÷ NG · r = (H − L) ÷ NG · สรุปผล: ใช้ได้ ${ok} ข้อ · ใช้ไม่ได้ ${keyed.length - ok} ข้อ`;
+  const legend = `<small class=mu>ความยาก p: 0.80–1.00 ง่ายมาก · 0.60–0.79 ค่อนข้างง่าย · 0.40–0.59 ปานกลาง · 0.20–0.39 ค่อนข้างยาก · 0.00–0.19 ยากมาก`
+    + `<br>อำนาจจำแนก r: 0.60–1.00 ดีมาก · 0.40–0.59 ดี · 0.20–0.39 พอใช้ · 0.10–0.19 ค่อนข้างต่ำ ควรปรับปรุง · 0.00–0.09 ต่ำมาก ต้องปรับปรุง</small>`;
+  const dash = '<td>-</td>';
+  const rows = items.map(x => `<tr><td>ข้อ ${x.i + 1}</td><td>${x.key ? x.H : '-'}</td><td>${x.key ? x.L : '-'}</td><td>${x.key ? x.R : '-'}</td>`
+    + (x.key
+      ? `<td><b>${x.p.toFixed(2)}</b></td><td>${x.b ? `<span class="tg ${x.b[2]}">${x.b[1]}</span>` : '-'}</td>`
+        + `<td><b>${x.r.toFixed(2)}</b></td><td>${x.d ? `<span class="tg ${x.d[2]}">${x.d[1]}</span>` : '-'}</td>`
+        + `<td><span class="tg ${x.use ? 'ม' : 'ข'}">${x.use ? 'ใช้ได้' : 'ใช้ไม่ได้'}</span></td>`
+      : `<td>-</td><td>-</td><td>-</td><td>-</td><td>ยังไม่กำหนดเฉลยข้อนี้</td>`)
+    + `</tr>`).join('');
+  const sum = k => keyed.reduce((a, x) => a + x[k], 0);
+  const avg = k => keyed.length ? sum(k) / keyed.length : 0;
+  const allSum = k => items.reduce((a, x) => a + x[k], 0);
+  const total = `<tr style="font-weight:700"><td>รวม</td><td>${allSum('H')}</td><td>${allSum('L')}</td><td>${allSum('R')}</td><td>${sum('p').toFixed(2)}</td><td></td><td>${sum('r').toFixed(2)}</td><td></td><td></td></tr>`;
+  const mean = `<tr style="font-weight:700"><td>เฉลี่ย</td><td>${(allSum('H') / (items.length || 1)).toFixed(2)}</td><td>${(allSum('L') / (items.length || 1)).toFixed(2)}</td><td>${(allSum('R') / (items.length || 1)).toFixed(2)}</td><td>${avg('p').toFixed(2)}</td><td></td><td>${avg('r').toFixed(2)}</td><td></td><td></td></tr>`;
+  const head = `<tr><th>ข้อที่</th><th>กลุ่มสูง (H)</th><th>กลุ่มต่ำ (L)</th><th>จำนวนผู้ตอบถูก (R)</th><th>ความยาก (p)</th><th>ระดับความยาก</th><th>อำนาจจำแนก (r)</th><th>ระดับอำนาจจำแนก</th><th>สรุปผล</th></tr>`;
+  const body = rows + total + mean;
+  if (om) return `<div class=om-card><h3>วิเคราะห์ข้อสอบรายข้อ (ความยาก / อำนาจจำแนก)</h3><p class=om-mu>${note}</p>${legend}<div class=om-tw style="margin-top:8px"><table class=om-t>${head}${body}</table></div></div>`;
+  return `<h3 style="margin-top:14px">วิเคราะห์ข้อสอบรายข้อ (ความยาก / อำนาจจำแนก)</h3><p class=mu>${note}</p>${legend}<div class=tw style="margin-top:8px"><table>${head}${body}</table></div>`;
+}
 function exres(id) {
     const t = D.tasks.find(x => x.id == id), c = D.classes.find(x => x.id == t.c), X = xs(t), all = ms(c), fin = all.filter(u => t.s[u] && !t.s[u].run), run = all.filter(u => t.s[u] && t.s[u].run).length;
     const sc0 = fin.map(u => +t.s[u].g), mx = +t.max || 1, avg = sc0.length ? sc0.reduce((a, b) => a + b) / sc0.length : null, pass = fin.filter(u => t.s[u].g / mx * 100 >= X.pass).length;
-    const item = t.q.map((q, i) => { const a = fin.filter(u => t.s[u].a && t.s[u].a[i] !== undefined), ok = a.filter(u => t.s[u].a[i] === q.a).length; return { i, p: fin.length ? ok / fin.length * 100 : null }; });
-    wide('ผลสอบ: ' + esc(t.t), `<div class=grid>${sc(fin.length + '/' + all.length, 'สอบแล้ว')}${sc(avg == null ? '-' : (avg / mx * 100).toFixed(1) + '%', 'คะแนนเฉลี่ย')}${sc(sc0.length ? Math.max(...sc0) + '/' + t.max : '-', 'สูงสุด')}${sc(fin.length ? Math.round(pass / fin.length * 100) + '%' : '-', 'ผ่านเกณฑ์ ' + X.pass + '%')}</div><div class=ar style="margin:0 0 8px"><span class=tg>กำลังสอบ ${run}</span><button class="b g s" onclick="exx('${id}','csv')">Excel</button><button class="b g s" onclick="exx('${id}')">PDF</button><button class="b g s" onclick="xshow('${id}')">${X.showScore ? '🙈 ซ่อนผลจากนักเรียน' : '📢 ประกาศผลให้นักเรียน'}</button></div><div class=tw><table><tr><th>เลขที่</th><th style="text-align:left">ชื่อ</th><th>คะแนน</th><th>%</th><th>ผล</th><th></th></tr>${all.map(u => { const s = t.s[u], ok = s && !s.run; return `<tr><td>${rno(c, u) || '-'}</td><td style="text-align:left">${esc(nm(u))}</td><td>${ok ? s.g + '/' + t.max : s ? 'กำลังสอบ' : 'ยังไม่สอบ'}</td><td>${ok ? (s.g / mx * 100).toFixed(0) + '%' : '-'}</td><td>${ok ? `<span class="tg ${s.g / mx * 100 >= X.pass ? 'ม' : 'ข'}">${s.g / mx * 100 >= X.pass ? 'ผ่าน' : 'ไม่ผ่าน'}</span>` : '-'}</td><td>${s ? `<button class="b s d" onclick="exr('${id}','${u}')">ให้สอบใหม่</button>` : ''}</td></tr>`; }).join('')}</table></div><h3 style="margin-top:14px">วิเคราะห์รายข้อ (% ตอบถูก)</h3>${item.map(x => `<div class=li style="gap:8px"><span style="width:52px">ข้อ ${x.i + 1}</span><div class=bar style="flex:1;margin:0"><i style="width:${x.p || 0}%"></i></div><span style="width:60px;text-align:right">${x.p == null ? '-' : x.p.toFixed(0) + '%'}</span></div>`).join('')}`, 860);
+    wide('ผลสอบ: ' + esc(t.t), `<div class=grid>${sc(fin.length + '/' + all.length, 'สอบแล้ว')}${sc(avg == null ? '-' : (avg / mx * 100).toFixed(1) + '%', 'คะแนนเฉลี่ย')}${sc(sc0.length ? Math.max(...sc0) + '/' + t.max : '-', 'สูงสุด')}${sc(fin.length ? Math.round(pass / fin.length * 100) + '%' : '-', 'ผ่านเกณฑ์ ' + X.pass + '%')}</div><div class=ar style="margin:0 0 8px"><span class=tg>กำลังสอบ ${run}</span><button class="b g s" onclick="exx('${id}','csv')">Excel</button><button class="b g s" onclick="exx('${id}')">PDF</button><button class="b g s" onclick="xshow('${id}')">${X.showScore ? '🙈 ซ่อนผลจากนักเรียน' : '📢 ประกาศผลให้นักเรียน'}</button></div><div class=tw><table><tr><th>เลขที่</th><th style="text-align:left">ชื่อ</th><th>คะแนน</th><th>%</th><th>ผล</th><th></th></tr>${all.map(u => { const s = t.s[u], ok = s && !s.run; return `<tr><td>${rno(c, u) || '-'}</td><td style="text-align:left">${esc(nm(u))}</td><td>${ok ? s.g + '/' + t.max : s ? 'กำลังสอบ' : 'ยังไม่สอบ'}</td><td>${ok ? (s.g / mx * 100).toFixed(0) + '%' : '-'}</td><td>${ok ? `<span class="tg ${s.g / mx * 100 >= X.pass ? 'ม' : 'ข'}">${s.g / mx * 100 >= X.pass ? 'ผ่าน' : 'ไม่ผ่าน'}</span>` : '-'}</td><td>${s ? `<button class="b s d" onclick="exr('${id}','${u}')">ให้สอบใหม่</button>` : ''}</td></tr>`; }).join('')}</table></div>${diffTable(t)}`, 860);
 }
 const exx = (id, f) => { const t = D.tasks.find(x => x.id == id); ex(exrows(t), 'ผลสอบ ' + t.t, f, cmeta(D.classes.find(x => x.id == t.c)).concat([['ข้อสอบ', t.t], ['คะแนนเต็ม', t.max]])); };
 const xshow = id => { const t = D.tasks.find(x => x.id == id); t.xs = { ...xs(t), showScore: xs(t).showScore ? 0 : 1 }; save(); exres(id); R(); };
@@ -4597,10 +4672,9 @@ function tRes(S) {
     }
     if (!S.t) return seg + noEx();
     const t = S.t, n = t.omr.n, k = t.omr.k, rows = ms(c).map(u => ({ u, s: t.s[u] && t.s[u].omr ? t.s[u] : null })), dn = rows.filter(r => r.s), gs = dn.map(r => r.s.g), avg = gs.length ? gs.reduce((a, b) => a + b) / gs.length : null;
-    const ia = dn.length ? Array.from({ length: n }, (_, q) => ({ q, p: dn.filter(r => okA(k[q], r.s.omr.a[q] == '-' ? '' : r.s.omr.a[q])).length / dn.length })).sort((x, y) => x.p - y.p).slice(0, 5) : [];
     return seg + `<div class=om-sts><div class=om-s><b>${dn.length}/${rows.length}</b><span>สแกนแล้ว</span></div><div class=om-s><b>${rows.length-dn.length}</b><span>ยังไม่สอบ / รอตรวจ</span></div><div class=om-s><b>${rows.length ? (dn.length/rows.length*100).toFixed(1)+'%' : '0%'}</b><span>ความคืบหน้าการตรวจ</span></div><div class=om-s><b>${avg == null ? '-' : avg.toFixed(1) + '/' + n}</b><span>คะแนนเฉลี่ย</span></div><div class=om-s><b>${avg == null ? '-' : pct(avg, n)}</b><span>ร้อยละเฉลี่ย</span></div><div class=om-s><b>${gs.length ? Math.max(...gs) : '-'}</b><span>สูงสุด</span></div><div class=om-s><b>${gs.length ? Math.min(...gs) : '-'}</b><span>ต่ำสุด</span></div></div>
 <div class=om-card><div class=om-row style="justify-content:space-between"><div><h3>ผลคะแนน ${esc(t.t)}</h3><p class=om-mu style="margin:0">คะแนนบันทึกเข้าประวัติคะแนนของห้องแล้วโดยอัตโนมัติ</p></div><div class=om-row><button class="om-btn om-gl" onclick="omEx('csv')">ส่งออก Excel</button><button class="om-btn om-gl" onclick="omEx()">ส่งออก PDF / พิมพ์</button></div></div><div class=om-tw style="margin-top:10px"><table class=om-t><tr><th>เลขที่</th><th>ชื่อ-นามสกุล</th><th>คะแนน</th><th>ร้อยละ</th><th>ถูก</th><th>ผิด</th><th>ว่าง</th><th>สแกนเมื่อ</th><th></th></tr>${rows.map(r => { if (!r.s) return `<tr><td>${esc(rno(c, r.u))}</td><td>${esc(nm(r.u))}</td><td colspan=6><span class=om-tg>ยังไม่ได้สแกน</span></td><td></td></tr>`; const x = stat(r.s.omr.a, k, n); return `<tr><td>${esc(rno(c, r.u))}</td><td>${esc(nm(r.u))}</td><td><b>${r.s.g}/${t.max}</b></td><td>${pct(r.s.g, t.max)}</td><td>${x.g}</td><td>${x.w}</td><td>${x.b}</td><td>${esc(r.s.omr.at)}</td><td class=om-nw><button class="om-btn om-gl om-sm" onclick="omView('${t.id}','${r.u}')">ดู</button> <button class="om-btn d om-sm" onclick="omDel('${t.id}','${r.u}')">ลบ</button></td></tr>`; }).join('')}</table></div></div>
-${ia.length ? `<div class=om-card><h3>ข้อที่ตอบถูกน้อยที่สุด</h3><div class=om-ia>${ia.map(x => `<div><span>ข้อ ${x.q + 1}</span><div class=om-bar><i style="width:${x.p * 100}%"></i></div><b>${Math.round(x.p * 100)}%</b></div>`).join('')}</div></div>` : ''}`;
+${diffTable(t, true)}`;
 }
 window.omView = (tid, u) => {
     const t = D.tasks.find(x => x.id == tid), s = t.s[u].omr, k = t.omr.k, n = t.omr.n, st = stat(s.a, k, n);
